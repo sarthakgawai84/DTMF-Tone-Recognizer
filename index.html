@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>DTMF Tone Recognizer</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --acc:#38bdf8; --ok:#22c55e; --txt:#e2e8f0; --mut:#94a3b8; --key:#334155; box-sizing:border-box; padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px); }
+  @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) { --bg:#f1f5f9; --card:#fff; --acc:#0284c7; --ok:#16a34a; --txt:#0f172a; --mut:#64748b; --key:#e2e8f0; } }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,sans-serif; background:var(--bg); color:var(--txt); padding:16px; display:flex; justify-content:center; }
+  .wrap { width:100%; max-width:520px; }
+  h1 { font-size:1.3rem; margin:0 0 4px; }
+  p.sub { color:var(--mut); margin:0 0 16px; font-size:.9rem; }
+  .card { background:var(--card); border-radius:14px; padding:16px; margin-bottom:14px; }
+  button { font:inherit; border:0; border-radius:10px; cursor:pointer; }
+  #startBtn { width:100%; padding:14px; background:var(--acc); color:#fff; font-weight:600; font-size:1rem; }
+  #startBtn.on { background:#ef4444; }
+  #status { color:var(--mut); font-size:.85rem; margin-top:8px; text-align:center; }
+  #big { font-size:5rem; text-align:center; font-weight:700; height:90px; line-height:90px; color:var(--acc); }
+  #big.hit { color:var(--ok); }
+  #freqs { text-align:center; color:var(--mut); font-size:.85rem; height:1.2em; }
+  #conf { height:6px; border-radius:3px; background:var(--key); margin-top:10px; overflow:hidden; }
+  #confBar { height:100%; width:0; background:var(--ok); transition:width .08s; }
+  #history { font-family:ui-monospace,monospace; font-size:1.4rem; letter-spacing:.15em; min-height:2em; word-break:break-all; }
+  .row { display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; }
+  .row small { color:var(--mut); }
+  .link { background:none; color:var(--acc); padding:4px 8px; }
+  canvas { width:100%; height:110px; display:block; }
+  .pad { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; }
+  .pad button { padding:14px 0; background:var(--key); color:var(--txt); font-size:1.2rem; font-weight:600; }
+  .pad button.act { background:var(--acc); color:#fff; }
+  label { font-size:.85rem; color:var(--mut); display:block; margin:12px 0 6px; }
+  input[type=range] { width:100%; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>📞 DTMF Tone Recognizer</h1>
+  <p class="sub">Press the test keypad (works without a mic) or play real DTMF tones near your mic.</p>
+
+  <div class="card">
+    <button id="startBtn">🎤 Start Listening</button>
+    <div id="status">Idle</div>
+  </div>
+
+  <div class="card">
+    <div id="big">–</div>
+    <div id="freqs">&nbsp;</div>
+    <div id="conf"><div id="confBar"></div></div>
+  </div>
+
+  <div class="card">
+    <div class="row"><small>Detected sequence</small><button class="link" id="clearBtn">Clear</button></div>
+    <div id="history"></div>
+  </div>
+
+  <div class="card">
+    <div class="row"><small>Tone energy (dB, 697–1633 Hz)</small></div>
+    <canvas id="viz" width="480" height="110"></canvas>
+    <label>Noise gate (dBFS): <span id="thVal">-45</span></label>
+    <input type="range" id="th" min="-70" max="-20" step="1" value="-45">
+  </div>
+
+  <div class="card">
+    <div class="row"><small>Test keypad (plays real DTMF tones)</small></div>
+    <div class="pad" id="pad"></div>
+  </div>
+</div>
+
+<script>
+const LOW  = [697, 770, 852, 941];
+const HIGH = [1209, 1336, 1477, 1633];
+const KEYS = [['1','2','3','A'],['4','5','6','B'],['7','8','9','C'],['*','0','#','D']];
+const FFT = 4096;
+const POLL_MS = 20;
+const CONFIRM = 3;
+const RELEASE = 3;
+const $ = id => document.getElementById(id);
+
+let ctx, analyser, stream, timer = null, buf, win, winSum = 0, winSq = 0;
+let running = false, lastDigit = null, cand = null, candN = 0, gap = RELEASE;
+let levels = new Array(8).fill(-120);
+
+function makeWindow(n) {
+  win = new Float32Array(n); winSum = 0; winSq = 0;
+  for (let i = 0; i < n; i++) {
+    win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (n - 1));
+    winSum += win[i]; winSq += win[i] * win[i];
+  }
+}
+
+function tonePower(x, freq, sr) {
+  const w = 2 * Math.PI * freq / sr, c = 2 * Math.cos(w);
+  let s1 = 0, s2 = 0;
+  for (let i = 0; i < x.length; i++) { const s0 = x[i] + c * s1 - s2; s2 = s1; s1 = s0; }
+  const mag2 = s1 * s1 + s2 * s2 - c * s1 * s2;
+  const A = 2 * Math.sqrt(Math.max(mag2, 0)) / winSum;
+  return A * A / 2;
+}
+const db = p => 10 * Math.log10(p + 1e-12);
+
+function detect(data, sr) {
+  if (!win || win.length !== data.length) makeWindow(data.length);
+  const x = new Float32Array(data.length);
+  let tot = 0, mean = 0;
+  for (let i = 0; i < data.length; i++) mean += data[i];
+  mean /= data.length;
+  for (let i = 0; i < data.length; i++) { x[i] = (data[i] - mean) * win[i]; tot += x[i] * x[i]; }
+  tot /= winSq;
+
+  const pl = LOW.map(f => tonePower(x, f, sr));
+  const ph = HIGH.map(f => tonePower(x, f, sr));
+  levels = pl.concat(ph).map(db);
+
+  const gate = parseFloat($('th').value);
+  if (db(tot) < gate) return null;
+
+  const top = a => { let i = 0; a.forEach((v, j) => { if (v > a[i]) i = j; }); return i; };
+  const li = top(pl), hi = top(ph);
+  const lp = pl[li], hp = ph[hi];
+  const l2 = Math.max(...pl.filter((_, i) => i !== li));
+  const h2 = Math.max(...ph.filter((_, i) => i !== hi));
+
+  if (db(lp) - db(l2) < 8 || db(hp) - db(h2) < 8) return null;
+  const twist = db(hp) - db(lp);
+  if (twist > 8 || twist < -10) return null;
+  const frac = (lp + hp) / tot;
+  if (frac < 0.6) return null;
+  const h2l = tonePower(x, LOW[li] * 2, sr), h2h = tonePower(x, HIGH[hi] * 2, sr);
+  if (db(lp) - db(h2l) < 15 || db(hp) - db(h2h) < 15) return null;
+
+  return { digit: KEYS[li][hi], low: LOW[li], high: HIGH[hi], conf: Math.min(1, (frac - 0.6) / 0.35) };
+}
+
+function tick() {
+  analyser.getFloatTimeDomainData(buf);
+  const r = detect(buf, ctx.sampleRate);
+  if (r) {
+    gap = 0;
+    $('confBar').style.width = Math.round(r.conf * 100) + '%';
+    if (r.digit === cand) candN++; else { cand = r.digit; candN = 1; }
+    if (candN >= CONFIRM && lastDigit !== r.digit) {
+      lastDigit = r.digit;
+      $('big').textContent = r.digit; $('big').classList.add('hit');
+      $('freqs').textContent = r.low + ' Hz + ' + r.high + ' Hz';
+      $('history').textContent += r.digit;
+    }
+  } else {
+    cand = null; candN = 0;
+    $('confBar').style.width = '0';
+    if (++gap >= RELEASE) { lastDigit = null; $('big').classList.remove('hit'); }
+  }
+  draw();
+}
+
+function draw() {
+  const c = $('viz'), g = c.getContext('2d');
+  const cs = getComputedStyle(document.documentElement);
+  g.clearRect(0, 0, c.width, c.height);
+  const bw = c.width / 8, labels = LOW.concat(HIGH);
+  levels.forEach((d, i) => {
+    const h = Math.max(0, Math.min(1, (d + 80) / 80)) * (c.height - 24);
+    g.fillStyle = i < 4 ? '#38bdf8' : '#a78bfa';
+    g.fillRect(i * bw + 8, c.height - 18 - h, bw - 16, h);
+    g.fillStyle = cs.getPropertyValue('--mut').trim() || '#94a3b8';
+    g.font = '12px sans-serif'; g.textAlign = 'center';
+    g.fillText(labels[i], i * bw + bw / 2, c.height - 4);
+  });
+}
+
+function ensureAudio() {
+  ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+  if (!analyser) {
+    analyser = ctx.createAnalyser();
+    analyser.fftSize = FFT;
+    buf = new Float32Array(FFT);
+  }
+  return ctx.resume();
+}
+
+async function start() {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation:false, noiseSuppression:false, autoGainControl:false, channelCount:1 }
+    });
+  } catch (e) {
+    $('status').textContent = 'Mic error: ' + e.message + ' (use https or localhost)';
+    return;
+  }
+  await ensureAudio();
+  ctx.createMediaStreamSource(stream).connect(analyser);
+  if (!timer) timer = setInterval(tick, POLL_MS);
+  running = true;
+  $('startBtn').textContent = '⏹ Stop Listening';
+  $('startBtn').classList.add('on');
+  $('status').textContent = 'Listening… ' + ctx.sampleRate + ' Hz, window ' + Math.round(FFT / ctx.sampleRate * 1000) + ' ms';
+}
+
+function stop() {
+  clearInterval(timer); timer = null;
+  stream && stream.getTracks().forEach(t => t.stop());
+  running = false; lastDigit = null; cand = null; candN = 0;
+  levels = new Array(8).fill(-120); draw();
+  $('startBtn').textContent = '🎤 Start Listening';
+  $('startBtn').classList.remove('on');
+  $('status').textContent = 'Idle';
+  $('big').textContent = '–'; $('big').classList.remove('hit');
+  $('confBar').style.width = '0';
+}
+
+$('startBtn').onclick = () => running ? stop() : start();
+$('clearBtn').onclick = () => { $('history').textContent = ''; $('big').textContent = '–'; $('freqs').innerHTML = '&nbsp;'; };
+$('th').oninput = e => $('thVal').textContent = e.target.value;
+
+function playTone(key, ms = 250) {
+  ensureAudio();
+  if (!timer) {
+    timer = setInterval(tick, POLL_MS);
+    $('status').textContent = 'Keypad loopback active (no mic needed)';
+  }
+  let li = -1, hi = -1;
+  KEYS.forEach((row, r) => row.forEach((k, c) => { if (k === key) { li = r; hi = c; } }));
+  const t = ctx.currentTime, gain = ctx.createGain();
+  gain.gain.setValueAtTime(0, t);
+  gain.gain.linearRampToValueAtTime(0.25, t + 0.005);
+  gain.gain.setValueAtTime(0.25, t + ms / 1000 - 0.005);
+  gain.gain.linearRampToValueAtTime(0, t + ms / 1000);
+  gain.connect(ctx.destination);
+  gain.connect(analyser);
+  [LOW[li], HIGH[hi]].forEach(f => {
+    const o = ctx.createOscillator();
+    o.frequency.value = f; o.connect(gain);
+    o.start(t); o.stop(t + ms / 1000);
+  });
+}
+
+KEYS.flat().forEach(k => {
+  const b = document.createElement('button');
+  b.textContent = k;
+  b.onclick = () => { b.classList.add('act'); setTimeout(() => b.classList.remove('act'), 250); playTone(k); };
+  $('pad').appendChild(b);
+});
+draw();
+</script>
+</body>
+</html>
